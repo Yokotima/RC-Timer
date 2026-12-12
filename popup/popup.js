@@ -1,46 +1,22 @@
 // ============================================================================
 // RS Time Injector — popup
 //
-// Rôle de la popup : rejouer la requête path_scores capturée par le worker,
-// avec un delta_time qu'on choisit, pour ajouter du temps au compte Rosetta
-// Stone sans passer par une leçon.
+// Rôle de la popup : afficher l'état (template capturé ?) et demander l'envoi.
+//
+// ⚠ L'ENVOI N'EST PLUS ICI : il vit dans worker.js. Une popup se ferme dès
+// qu'on clique ailleurs, ce qui tuait son contexte JS en plein envoi. Le
+// worker survit : la popup lui envoie juste { type: "addTime", minutes } et
+// affiche le journal tant qu'elle est ouverte (messages "progress").
 //
 // Le worker (worker.js) a mémorisé dans storage.local :
 //   - "template" : { url, headers, body } de la dernière requête path_scores
 //   - "meta"     : token de session, user id, cours
-//
-// Ici on lit ce template, on patche le <delta_time> du XML, et on envoie.
 // ============================================================================
 
 const api = globalThis.browser ?? globalThis.chrome;
 
 const TEMPLATE_KEY = "template"; // écrit par worker.js
 const META_KEY = "meta"; // écrit par worker.js (non utilisé ici, affiché via template)
-
-// ----------------------------------------------------------------------------
-// Constantes
-// ----------------------------------------------------------------------------
-
-// Borne maximale de delta_time acceptée par le backend (testé empiriquement :
-// au-delà, la requête ne passe plus). Le total est donc découpé en plusieurs
-// requêtes de 30000 ms chacune ; seule la dernière peut être plus petite.
-const MAX_DELTA = 30000;
-
-// Pause entre deux requêtes (ms), pour ne pas marteler le tracking d'un coup.
-const PAUSE_BETWEEN_REQUESTS_MS = 400;
-
-// Headers à retirer avant de rejouer la requête : le navigateur les recalcule
-// au moment du fetch, et les envoyer manuellement provoque des erreurs.
-const FORBIDDEN_HEADERS = new Set([
-  "host",
-  "content-length",
-  "connection",
-  ":authority", // pseudo-headers HTTP/2
-  ":method",
-  ":path",
-  ":scheme",
-  ":status",
-]);
 
 // ----------------------------------------------------------------------------
 // État et éléments DOM
@@ -124,52 +100,7 @@ async function pingWorker() {
 }
 
 // ----------------------------------------------------------------------------
-// Préparation de la requête
-// ----------------------------------------------------------------------------
-
-// Renvoie le body XML du template avec delta_time et updated_at remplacés.
-function patchTimeXml(body, deltaMs) {
-  const doc = new DOMParser().parseFromString(body, "text/xml");
-  doc.querySelector("delta_time").textContent = String(deltaMs);
-  doc.querySelector("updated_at").textContent = String(Date.now());
-  return new XMLSerializer().serializeToString(doc);
-}
-
-// Copie les headers du template en retirant ceux que fetch recalculera seul.
-function replayableHeaders(headers) {
-  const out = {};
-  for (const [name, value] of Object.entries(headers)) {
-    const lower = name.toLowerCase();
-    if (FORBIDDEN_HEADERS.has(lower)) continue;
-    if (lower.startsWith("sec-fetch-")) continue; // sec-fetch-mode, -dest…
-    out[name] = value;
-  }
-  return out;
-}
-
-// Découpe le total en tranches de MAX_DELTA ; la dernière tranche porte le reste.
-function splitChunks(totalMs) {
-  const chunks = [];
-  let remaining = totalMs;
-  while (remaining > 0) {
-    chunks.push(Math.min(remaining, MAX_DELTA));
-    remaining -= MAX_DELTA;
-  }
-  return chunks;
-}
-
-// Envoie une requête et renvoie { ok, status, text } (text tronqué pour le log).
-async function sendRequest(url, headers, bodyXml) {
-  const res = await fetch(url, { method: "POST", headers, body: bodyXml });
-  let text = "";
-  try {
-    text = (await res.text()).slice(0, 200);
-  } catch (_e) {}
-  return { status: res.status, ok: res.ok, text };
-}
-
-// ----------------------------------------------------------------------------
-// Envoi
+// Envoi (délégue au worker)
 // ----------------------------------------------------------------------------
 
 btnAdd.addEventListener("click", async () => {
@@ -178,40 +109,46 @@ btnAdd.addEventListener("click", async () => {
   const minutes = Number(inputMin.value);
   if (!minutes || minutes <= 0) return log("⚠ Minutes invalides");
 
-  // Le backend lit delta_time en millisecondes : on convertit les minutes.
-  const totalMs = Math.round(minutes * 60000);
-  const chunks = splitChunks(totalMs);
-
+  elLog.textContent = "";
   sending = true;
   btnAdd.disabled = true;
-  elLog.textContent = "";
 
-  log(`▶ ${minutes} min en ${chunks.length} requête(s) de ${MAX_DELTA} ms max`);
-
-  const headers = replayableHeaders(template.headers);
-  let okCount = 0;
-
-  for (let i = 0; i < chunks.length; i++) {
-    const isLast = i === chunks.length - 1;
-    log(`Requête ${i + 1}/${chunks.length} → delta_time=${chunks[i]}${isLast ? " (reste)" : ""}`);
-    try {
-      const bodyXml = patchTimeXml(template.body, chunks[i]);
-      const r = await sendRequest(template.url, headers, bodyXml);
-      if (r.ok) {
-        okCount++;
-        log(`  ✓ HTTP ${r.status}`);
-      } else {
-        log(`  ✗ HTTP ${r.status} — ${r.text}`);
-      }
-    } catch (e) {
-      log(`  ✗ Erreur réseau : ${e.message}`);
-    }
-    if (!isLast) await new Promise((res) => setTimeout(res, PAUSE_BETWEEN_REQUESTS_MS));
+  // Le worker prend le relais : il envoie même si la popup se ferme ensuite.
+  const res = await api.runtime.sendMessage({ type: "addTime", minutes });
+  if (!res?.ok) {
+    log(`✗ ${res?.error ?? "Worker injoignable"}`);
+    sending = false;
+    renderTemplate();
   }
+});
 
-  log(`■ Terminé : ${okCount}/${chunks.length} requête(s) acceptée(s).`);
-  sending = false;
-  renderTemplate();
+// Journal : suit la progression envoyée par le worker tant qu'on est là.
+api.runtime.onMessage.addListener((msg) => {
+  if (msg?.type !== "progress") return;
+  switch (msg.kind) {
+    case "start":
+      log(`▶ ${msg.minutes} min en ${msg.chunks} requête(s)`);
+      break;
+    case "request":
+      log(
+        `Requête ${msg.index}/${msg.total} → delta_time=${msg.delta}${msg.last ? " (reste)" : ""}`,
+      );
+      break;
+    case "result":
+      if (msg.ok) log(`  ✓ HTTP ${msg.status}`);
+      else log(`  ✗ HTTP ${msg.status} — ${msg.text}`);
+      break;
+    case "done":
+      log(`■ Terminé : ${msg.okCount}/${msg.total} requête(s) acceptée(s).`);
+      sending = false;
+      renderTemplate();
+      break;
+    case "error":
+      log(`✗ ${msg.message}`);
+      sending = false;
+      renderTemplate();
+      break;
+  }
 });
 
 // ----------------------------------------------------------------------------

@@ -234,15 +234,139 @@ api.webRequest.onCompleted.addListener(onCompleted, captureFilter, []);
 api.webRequest.onErrorFinished.addListener(onErrorFinished, captureFilter, []);
 
 // ----------------------------------------------------------------------------
-// Messages (ping de la popup)
+// Envoi de temps
+//
+// La boucle d'envoi vit ICI et non dans la popup : une popup se ferme dès qu'on
+// clique ailleurs, ce qui tuait son contexte JS en plein milieu de l'envoi.
+// Le worker, lui, survit. La popup ne fait plus que demander « envoie X min »
+// et afficher le journal tant qu'elle est ouverte (messages "progress").
+// ----------------------------------------------------------------------------
+
+// Borne maximale de delta_time acceptée par le backend (testé empiriquement :
+// au-delà, la requête ne passe plus). Le total est donc découpé en plusieurs
+// requêtes de 30000 ms chacune ; seule la dernière peut être plus petite.
+const MAX_DELTA = 30000;
+
+// Pause entre deux requêtes (ms), pour ne pas marteler le tracking d'un coup.
+const PAUSE_BETWEEN_REQUESTS_MS = 400;
+
+// Headers à retirer avant de rejouer la requête : le navigateur les recalcule
+// au moment du fetch, et les envoyer manuellement provoque des erreurs.
+const FORBIDDEN_HEADERS = new Set([
+  "host",
+  "content-length",
+  "connection",
+  ":authority", // pseudo-headers HTTP/2
+  ":method",
+  ":path",
+  ":scheme",
+  ":status",
+]);
+
+let sending = false; // un seul envoi à la fois
+stats.sending = false;
+
+// Copie les headers du template en retirant ceux que fetch recalculera seul.
+function replayableHeaders(headers) {
+  const out = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (FORBIDDEN_HEADERS.has(lower)) continue;
+    if (lower.startsWith("sec-fetch-")) continue; // sec-fetch-mode, -dest…
+    out[name] = value;
+  }
+  return out;
+}
+
+// Découpe le total en tranches de MAX_DELTA ; la dernière tranche porte le reste.
+function splitChunks(totalMs) {
+  const chunks = [];
+  let remaining = totalMs;
+  while (remaining > 0) {
+    chunks.push(Math.min(remaining, MAX_DELTA));
+    remaining -= MAX_DELTA;
+  }
+  return chunks;
+}
+
+// Renvoie le body XML du template avec delta_time et updated_at remplacés.
+function patchTimeXml(body, deltaMs) {
+  const doc = new DOMParser().parseFromString(body, "text/xml");
+  doc.querySelector("delta_time").textContent = String(deltaMs);
+  doc.querySelector("updated_at").textContent = String(Date.now());
+  return new XMLSerializer().serializeToString(doc);
+}
+
+// Notifie la popup pour son journal. Fire-and-forget : si elle est fermée,
+// sendMessage rejette simplement et l'envoi continue sans spectateur.
+function notify(event) {
+  try {
+    api.runtime.sendMessage({ type: "progress", ...event });
+  } catch (_e) {}
+}
+
+// Envoi complet : lit le template, découpe en tranches, envoie avec une pause.
+async function runAddTime(minutes) {
+  const stored = await api.storage.local.get(TEMPLATE_KEY);
+  const tpl = stored[TEMPLATE_KEY];
+  if (!tpl?.url || !tpl?.body) {
+    return notify({ kind: "error", message: "Aucun template capturé" });
+  }
+
+  // Le backend lit delta_time en millisecondes : on convertit les minutes.
+  const totalMs = Math.round(minutes * 60000);
+  const chunks = splitChunks(totalMs);
+
+  sending = true;
+  stats.sending = true;
+  notify({ kind: "start", minutes, chunks: chunks.length });
+
+  const headers = replayableHeaders(tpl.headers);
+  let okCount = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    notify({ kind: "request", index: i + 1, total: chunks.length, delta: chunks[i], last: isLast });
+    try {
+      const res = await fetch(tpl.url, {
+        method: "POST",
+        headers,
+        body: patchTimeXml(tpl.body, chunks[i]),
+      });
+      let text = "";
+      try {
+        text = (await res.text()).slice(0, 200);
+      } catch (_e) {}
+      if (res.ok) okCount++;
+      notify({ kind: "result", index: i + 1, status: res.status, ok: res.ok, text });
+    } catch (e) {
+      notify({ kind: "result", index: i + 1, status: 0, ok: false, text: e.message });
+    }
+    if (!isLast) await new Promise((r) => setTimeout(r, PAUSE_BETWEEN_REQUESTS_MS));
+  }
+
+  sending = false;
+  stats.sending = false;
+  notify({ kind: "done", okCount, total: chunks.length });
+}
+
+// ----------------------------------------------------------------------------
+// Messages (ping + envoi de temps depuis la popup)
 // ----------------------------------------------------------------------------
 
 api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "ping") {
     sendResponse({ ok: true, stats: { ...stats } });
-    return true;
+    return;
   }
-  return false;
+  if (msg?.type === "addTime") {
+    if (sending) {
+      sendResponse({ ok: false, error: "Envoi déjà en cours" });
+    } else {
+      runAddTime(Number(msg.minutes)); // fire-and-forget, le journal suit via "progress"
+      sendResponse({ ok: true });
+    }
+  }
 });
 
 console.info("RS Time Injector démarré — en attente de requêtes path_scores");
