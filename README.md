@@ -21,5 +21,5 @@ Rosetta Stone limite le nombre de leçons/jours selon ton plan. L'extension capt
 3. Entre le nombre de minutes → **Add Time**
 
 **PS :** Lors d'un ajout de temps, laisse la popup ouverte.
-> L'ajout peut se faire n'importe où dans l'application. Je recommande de le faire depuis le menu principal,
+> L'ajout peut se faire n'importe où (y compris si rosetta n'est pas ouvert, tant que le token est présent sur l'extention). Je recommande de le faire depuis le menu principal,
 > pour voir le temps ajouté en direct (rafraîchis avec F5).
