@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <title>RS Sniffer</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="toolbar">
+      <div class="row">
+        <h1>RS Sniffer</h1>
+        <span id="count" class="count">0 requêtes</span>
+        <span class="spacer"></span>
+        <span id="worker-status" class="count" title="Diagnostic du background script">…</span>
+        <button id="btn-pause" title="Geler l'affichage (la capture continue)">⏸ Pause</button>
+        <button id="btn-clear" title="Vider l'historique">🗑 Clear</button>
+      </div>
+      <div class="row">
+        <input
+          id="filter-text"
+          type="search"
+          placeholder="Filtrer (URL, body…) — ex: path_scores, AddProgress…"
+        />
+        <select id="filter-method">
+          <option value="">Toutes méthodes</option>
+          <option value="GET">GET</option>
+          <option value="POST">POST</option>
+          <option value="PUT">PUT</option>
+        </select>
+      </div>
+      <div class="row">
+        <input
+          id="filter-url"
+          type="text"
+          placeholder="Filtre de capture (pattern d'URL webRequest)"
+          spellcheck="false"
+        />
+        <button id="btn-apply-filter" title="Appliquer le filtre de capture">Appliquer</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="list-pane">
+        <ul id="request-list"></ul>
+        <p id="empty" class="empty">
+          Aucune requête capturée.<br />
+          Ouvre Rosetta Stone dans un onglet et fais un exercice, ou élargis le
+          filtre de capture (ex: <code>*://*/*</code>).
+        </p>
+      </section>
+
+      <section id="detail-pane" class="hidden">
+        <div class="detail-header">
+          <span id="d-method" class="badge method"></span>
+          <span id="d-status" class="badge status"></span>
+          <span class="spacer"></span>
+          <button id="btn-copy-fetch" title="Copier en fetch()">fetch</button>
+          <button id="btn-copy-curl" title="Copier en cURL">cURL</button>
+          <label class="origin-toggle" title="Force l'Origin sur https://tracking.rosettastone.com/ au replay (comme le fait RosettaStonks) — pour tester si le backend ne rejette que l'Origin">
+            <input type="checkbox" id="chk-origin" /> 🎭 Origin RS
+          </label>
+          <button id="btn-replay" title="Rejouer la requête depuis la popup">▶ Replay</button>
+          <button id="btn-close-detail" title="Fermer">✕</button>
+        </div>
+        <div id="d-url" class="url"></div>
+
+        <div id="add-time" class="hidden">
+          <span class="at-label">⏱ Ajouter</span>
+          <input type="number" id="at-minutes" value="30" min="1" max="480" step="5" />
+          <span class="unit">min</span>
+          <button id="btn-add-time" title="Rejoue la requête path_scores en tranches ≤ 8 min avec delta_time modifié (comme RosettaStonks, mais intégré)">➕ Add Time</button>
+          <span id="at-status" class="at-status"></span>
+        </div>
+
+        <pre id="replay-output" class="hidden"></pre>
+
+        <nav class="tabs">
+          <button data-tab="body" class="active">Body</button>
+          <button data-tab="headers">Headers</button>
+          <button data-tab="response-headers">Réponse headers</button>
+          <button data-tab="raw">JSON brut</button>
+        </nav>
+        <pre id="d-content" class="content"></pre>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
