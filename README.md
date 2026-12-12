@@ -6,10 +6,6 @@ Extension Firefox qui ajoute du temps sur **Rosetta Stone Foundations**.
 
 L'extension capture la requête `path_scores` que l'app envoie à `tracking.rosettastone.com` (avec le score, les bonnes/mauvaises réponses et un `delta_time` en millisecondes), puis rejoue cette requête avec du **temps ajouté** — sans passer par une leçon ni validation.
 
-## À quoi ça sert ?
-
-Tu entres un nombre de minutes dans le popup → l'extension découpe le temps en tranches de 30 000 ms (limite acceptée par le serveur) et envoie les requêtes directement. Le compteur de temps de ton compte augmente comme si tu avais fait la leçon.
-
 ## Installation sur Firefox
 
 1. Récupère le fichier **`rs-timer.xpi`**
