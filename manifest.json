@@ -1,11 +1,22 @@
 {
     "manifest_version": 3,
     "name": "RS Time Injector",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Ajoute du temps à Rosetta Stone Foundations : capture la requête path_scores automatiquement et envoie du temps à la demande, sans leçon ni validation.",
     "permissions": ["webRequest", "webRequestBlocking", "storage"],
     "host_permissions": ["<all_urls>"],
     "background": { "scripts": ["worker.js"] },
+    "browser_specific_settings": {
+        "gecko": {
+            "id": "rs-time-injector@local",
+            "strict_min_version": "115.0"
+        }
+    },
+    "icons": {
+        "32": "icons/rs-timer-32.png",
+        "64": "icons/rs-timer-64.png",
+        "128": "icons/rs-timer-128.png"
+    },
     "action": {
         "default_popup": "popup/index.html",
         "default_title": "RS Time Injector"
