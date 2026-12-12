@@ -1,66 +1,58 @@
-// RosettaStonks Sniffer — background script (Firefox MV3)
-// Capture les requêtes réseau (body + headers + statut) via webRequest,
-// les garde en mémoire et dans browser.storage.session pour la popup.
+// ============================================================================
+// RS Time Injector — background script (Firefox MV3)
+//
+// Deux rôles :
+//
+//  1. CAPTURE — mémorise la dernière requête POST path_scores (URL + headers
+//     + body XML) dans storage.local, plus le token de session vu sur n'importe
+//     quelle requête vers tracking.rosettastone.com. La popup n'a alors plus
+//     besoin d'une leçon en cours : elle rejoue le template avec un delta_time
+//     modifié pour ajouter du temps au compte.
+//
+//  2. RÉÉCRITURE D'ORIGIN — les requêtes envoyées depuis une extension portent
+//     Origin: moz-extension://… et se font répondre :
+//        403 {"error":"Requests from extensions are not allowed"}
+//     Un listener webRequest BLOQUANT réécrit l'Origin en
+//     https://tracking.rosettastone.com/ pour toute requête de tabId -1.
+// ============================================================================
 
 const api = globalThis.browser ?? globalThis.chrome;
 
-const STORAGE_KEY = "requests";
-const MAX_ENTRIES = 500; // ring buffer en mémoire
-const MAX_PERSISTED = 250; // max persisté dans storage.session
-const MAX_BODY_CHARS = 128 * 1024; // troncature des gros bodies
+const TRACKING_ORIGIN = "https://tracking.rosettastone.com";
+const TEMPLATE_KEY = "template"; // { url, headers, body, capturedAt } — lu par la popup
+const META_KEY = "meta"; // { token, userId, course, updatedAt } — infos pratiques
 
-/** @type {Array<object>} records terminés, du plus récent au plus ancien */
-let entries = [];
-/** requestId -> record en cours de construction */
-const pending = new Map();
-
-let currentFilter = { urls: ["*://*/*"] };
-let saveTimer = null;
-
+// Stats exposées à la popup via le message "ping" (point vert + tooltip).
 const stats = {
   startedAt: Date.now(),
-  beforeRequest: 0,
-  completed: 0,
-  errors: 0,
-  rewritten: 0, // Origin réécrites (requêtes d'extensions)
+  captured: 0, // templates path_scores enregistrés
+  lastStatus: null, // statut HTTP de la dernière capture
+  rewritten: 0, // requêtes dont l'Origin a été réécrite
   lastError: null,
 };
 
-// ---------------------------------------------------------------- helpers
+// Template en cours de construction : on attend d'avoir l'URL (onBeforeRequest),
+// les headers (onBeforeSendHeaders) et le body avant de l'enregistrer.
+let tplPending = null; // { requestId, url, headers:{}, body }
+let lastToken = null; // dernier token de session vu (pour éviter les écritures inutiles)
+let metaCache = { userId: null, course: null };
 
-function truncate(str) {
-  if (typeof str !== "string") return str;
-  if (str.length <= MAX_BODY_CHARS) return str;
-  return (
-    str.slice(0, MAX_BODY_CHARS) +
-    `\n\n… [tronqué : ${str.length} caractères au total]`
-  );
-}
+// ----------------------------------------------------------------------------
+// Helpers
+// ----------------------------------------------------------------------------
 
+// Décode le body binaire d'une requête en texte (le XML path_score).
 function decodeRequestBody(details) {
   const rb = details.requestBody;
-  if (!rb) return null;
-  if (rb.raw && rb.raw.length > 0) {
-    try {
-      return truncate(new TextDecoder().decode(rb.raw[0].bytes));
-    } catch (_e) {
-      return "[body binaire non décodable]";
-    }
+  if (!rb || !rb.raw || rb.raw.length === 0) return null;
+  try {
+    return new TextDecoder().decode(rb.raw[0].bytes);
+  } catch (_e) {
+    return null;
   }
-  if (rb.formData) {
-    const parts = [];
-    for (const [name, values] of Object.entries(rb.formData)) {
-      for (const v of values) {
-        parts.push(
-          typeof v === "string" ? `${name}=${v}` : `${name}=[fichier]`,
-        );
-      }
-    }
-    return truncate(parts.join("\n"));
-  }
-  return null;
 }
 
+// Convertit la liste de headers [{name, value}] en objet simple.
 function headersToObject(headers) {
   const out = {};
   if (!headers) return out;
@@ -68,43 +60,67 @@ function headersToObject(headers) {
   return out;
 }
 
-function getRecord(requestId) {
-  let rec = pending.get(requestId);
-  if (!rec) {
-    rec = {
-      id: requestId,
-      tabId: null,
-      method: "?",
-      url: "",
-      requestHeaders: {},
-      requestBody: null,
-      responseHeaders: {},
-      status: null,
-      statusText: "",
-      resourceType: "",
-      startTime: Date.now(),
-      endTime: null,
-    };
-    pending.set(requestId, rec);
+// Enregistre le template complet dans storage.local (lu par la popup).
+async function saveTemplate() {
+  if (!tplPending || !tplPending.body) return;
+  const tpl = {
+    url: tplPending.url,
+    headers: tplPending.headers,
+    body: tplPending.body,
+    capturedAt: Date.now(),
+  };
+  tplPending = null;
+  stats.captured++;
+  try {
+    await api.storage.local.set({ [TEMPLATE_KEY]: tpl });
+  } catch (e) {
+    stats.lastError = "saveTemplate: " + e.message;
   }
-  return rec;
 }
 
-// ---------------------------------------------------------------- listeners
+// Enregistre les infos de session (token, user id, cours).
+async function saveMeta() {
+  const meta = { ...metaCache, token: lastToken, updatedAt: Date.now() };
+  try {
+    await api.storage.local.set({ [META_KEY]: meta });
+  } catch (e) {
+    stats.lastError = "saveMeta: " + e.message;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Listeners de capture
+//
+// ⚠ ENREGISTREMENT SYNCHRONE AU TOP LEVEL : les event pages MV3 de Firefox se
+// suspendent — un listener enregistré après un await peut ne jamais être vu.
+// ----------------------------------------------------------------------------
 
 function onBeforeRequest(details) {
-  stats.beforeRequest++;
   try {
-    const rec = getRecord(details.requestId);
-    rec.tabId = details.tabId;
-    rec.method = details.method;
-    rec.url = details.url;
-    rec.resourceType = details.type ?? "";
-    // NB: details.timeStamp est relatif au chargement de la page sous Chrome
-    // (epoch seulement sous Firefox) → on utilise l'horloge locale.
-    rec.startTime = Date.now();
-    const body = decodeRequestBody(details);
-    if (body !== null) rec.requestBody = body;
+    const url = details.url;
+
+    // Infos génériques extraites de n'importe quelle URL tracking.
+    const userMatch = url.match(/\/users\/(\d+)/);
+    if (userMatch && userMatch[1] !== metaCache.userId) {
+      metaCache.userId = userMatch[1];
+      saveMeta();
+    }
+    const courseMatch = url.match(/[?&]course=([^&]+)/);
+    if (courseMatch && courseMatch[1] !== metaCache.course) {
+      metaCache.course = decodeURIComponent(courseMatch[1]);
+      saveMeta();
+    }
+
+    // Début de capture d'un template : on récupère URL + body tout de suite,
+    // les headers arriveront à l'étape suivante.
+    if (details.method === "POST" && url.includes("/path_scores")) {
+      tplPending = {
+        requestId: details.requestId,
+        url,
+        headers: {},
+        body: decodeRequestBody(details),
+      };
+    }
   } catch (e) {
     stats.lastError = "onBeforeRequest: " + e.message;
   }
@@ -112,8 +128,24 @@ function onBeforeRequest(details) {
 
 function onBeforeSendHeaders(details) {
   try {
-    const rec = getRecord(details.requestId);
-    Object.assign(rec.requestHeaders, headersToObject(details.requestHeaders));
+    const hdrs = details.requestHeaders ?? [];
+
+    // Le token de session est présent sur TOUTES les requêtes tracking :
+    // on le mémorise dès qu'il change.
+    for (const h of hdrs) {
+      if (h.name.toLowerCase() === "x-rosettastone-session-token") {
+        if (h.value !== lastToken) {
+          lastToken = h.value;
+          saveMeta();
+        }
+        break;
+      }
+    }
+
+    // Headers du template path_scores en cours de capture.
+    if (tplPending && details.requestId === tplPending.requestId) {
+      Object.assign(tplPending.headers, headersToObject(hdrs));
+    }
   } catch (e) {
     stats.lastError = "onBeforeSendHeaders: " + e.message;
   }
@@ -121,104 +153,45 @@ function onBeforeSendHeaders(details) {
 
 function onResponseStarted(details) {
   try {
-    const rec = getRecord(details.requestId);
-    Object.assign(rec.responseHeaders, headersToObject(details.responseHeaders));
-    // Firefox ne fournit details.status QUE dans onResponseStarted
-    // (pas dans onCompleted contrairement à Chrome) → on le capture ici.
-    if (typeof details.status === "number" && details.status > 0) {
-      rec.status = details.status;
-      rec.statusText = details.statusLine ?? "";
+    if (tplPending && details.requestId === tplPending.requestId) {
+      if (typeof details.status === "number" && details.status > 0) {
+        stats.lastStatus = details.status;
+      }
     }
   } catch (e) {
     stats.lastError = "onResponseStarted: " + e.message;
   }
 }
 
-function finishRequest(requestId, status, statusText) {
-  const rec = pending.get(requestId);
-  if (!rec) return;
-  pending.delete(requestId);
-  // ne pas écraser un statut déjà connu via onResponseStarted
-  if (typeof rec.status !== "number" || !rec.status) {
-    rec.status = status ?? 0;
-    rec.statusText = statusText ?? "";
-  }
-  rec.endTime = Date.now();
-
-  entries.unshift(rec);
-  if (entries.length > MAX_ENTRIES) entries.length = MAX_ENTRIES;
-
-  scheduleSave();
-
-  // notification temps réel vers la popup (ignorée si personne n'écoute)
-  try {
-    api.runtime.sendMessage({ type: "entry", record: rec }).catch(() => {});
-  } catch (_e) {}
-}
-
+// La requête est terminée : le template a tout ce qu'il faut, on l'enregistre.
 function onCompleted(details) {
-  stats.completed++;
-  finishRequest(details.requestId, details.status ?? 0, details.error ?? "");
-}
-
-function onErrorFinished(details) {
-  stats.errors++;
-  finishRequest(details.requestId, 0, details.error ?? "error");
-}
-
-// ---------------------------------------------------------------- storage
-
-function scheduleSave() {
-  if (saveTimer) return;
-  saveTimer = setTimeout(async () => {
-    saveTimer = null;
-    try {
-      await api.storage.session.set({
-        [STORAGE_KEY]: entries.slice(0, MAX_PERSISTED),
-      });
-    } catch (_e) {}
-  }, 500);
-}
-
-// ---------------------------------------------------------------- filter
-
-function applyFilter(pattern) {
-  const next = { urls: [pattern] };
-  if (JSON.stringify(next) === JSON.stringify(currentFilter)) return;
-  currentFilter = next;
-  for (const [name, fn, extra] of listeners) {
-    try {
-      api.webRequest[name].removeListener(fn);
-    } catch (_e) {}
-    try {
-      api.webRequest[name].addListener(fn, currentFilter, extra);
-    } catch (e) {
-      stats.lastError = `re-register ${name}: ${e.message}`;
+  try {
+    if (tplPending && details.requestId === tplPending.requestId) {
+      saveTemplate(); // async, fire-and-forget
     }
+  } catch (e) {
+    stats.lastError = "onCompleted: " + e.message;
   }
 }
 
-// ---------------------------------------------------------------- registration
-// ENREGISTREMENT SYNCHRONE AU TOP LEVEL : les event pages MV3 de Firefox se
-// suspendent quand il n'y a rien de synchrone en attente — un listener
-// enregistré après un await peut ne jamais être vu.
+// Erreur réseau pendant la capture : on garde ce qu'on a quand même.
+function onErrorFinished(details) {
+  try {
+    if (tplPending && details.requestId === tplPending.requestId) {
+      saveTemplate();
+    }
+  } catch (e) {
+    stats.lastError = "onErrorFinished: " + e.message;
+  }
+}
 
-const listeners = [
-  ["onBeforeRequest", onBeforeRequest, ["requestBody"]],
-  ["onBeforeSendHeaders", onBeforeSendHeaders, ["requestHeaders"]],
-  ["onResponseStarted", onResponseStarted, ["responseHeaders"]],
-  ["onCompleted", onCompleted, []],
-  ["onErrorFinished", onErrorFinished, []],
-];
-
-// ---------------------------------------------------------------- réécriture d'Origin
-// Le backend de Rosetta Stone rejette les requêtes d'extensions :
-//   403 {"error":"Requests from extensions are not allowed"}
-// RosettaStonks contourne ça en réécrivant l'Origin sur ses propres POST
-// (tabId -1). On fait pareil — et même mieux : notre listener s'applique à
-// TOUTES les requêtes d'extensions, donc nos replays ET ceux de
-// RosettaStonks reçoivent un Origin légitime.
-// ENREGISTREMENT SYNCHRONE AU TOP LEVEL (comme les listeners de capture).
+// ----------------------------------------------------------------------------
+// Réécriture d'Origin (listener bloquant)
+//
+// Ne concerne que les requêtes D'EXTENSIONS (tabId -1) : couvre nos propres
+// envois depuis la popup — et ceux de RosettaStonks si les deux extensions
+// tournent en même temps.
+// ----------------------------------------------------------------------------
 
 function rewriteOriginListener(details) {
   try {
@@ -227,10 +200,7 @@ function rewriteOriginListener(details) {
     const headers = details.requestHeaders.filter(
       (h) => h.name.toLowerCase() !== "origin",
     );
-    headers.push({
-      name: "Origin",
-      value: "https://tracking.rosettastone.com/",
-    });
+    headers.push({ name: "Origin", value: TRACKING_ORIGIN + "/" });
     stats.rewritten++;
     return { requestHeaders: headers };
   } catch (e) {
@@ -238,68 +208,41 @@ function rewriteOriginListener(details) {
   }
 }
 
-try {
-  api.webRequest.onBeforeSendHeaders.addListener(
-    rewriteOriginListener,
-    { urls: ["*://tracking.rosettastone.com/*"] },
-    ["requestHeaders", "blocking"],
-  );
-} catch (e) {
-  stats.lastError = `register rewriteOrigin: ${e.message}`;
-}
+const captureFilter = { urls: ["*://tracking.rosettastone.com/*"] };
 
-// ---------------------------------------------------------------- messages
+// Le listener bloquant est enregistré en premier, puis le listener de capture
+// sur le même event (Firefox les appelle tous dans l'ordre).
+api.webRequest.onBeforeSendHeaders.addListener(
+  rewriteOriginListener,
+  captureFilter,
+  ["requestHeaders", "blocking"],
+);
+api.webRequest.onBeforeSendHeaders.addListener(
+  onBeforeSendHeaders,
+  captureFilter,
+  ["requestHeaders"],
+);
+api.webRequest.onBeforeRequest.addListener(onBeforeRequest, captureFilter, [
+  "requestBody",
+]);
+api.webRequest.onResponseStarted.addListener(
+  onResponseStarted,
+  captureFilter,
+  ["responseHeaders"],
+);
+api.webRequest.onCompleted.addListener(onCompleted, captureFilter, []);
+api.webRequest.onErrorFinished.addListener(onErrorFinished, captureFilter, []);
+
+// ----------------------------------------------------------------------------
+// Messages (ping de la popup)
+// ----------------------------------------------------------------------------
 
 api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type === "snapshot") {
-    sendResponse({
-      entries: entries.slice(0, MAX_PERSISTED),
-      filter: currentFilter.urls[0],
-      stats: { ...stats },
-    });
-    return true;
-  }
   if (msg?.type === "ping") {
-    sendResponse({ ok: true, filter: currentFilter.urls[0], stats: { ...stats } });
-    return true;
-  }
-  if (msg?.type === "clear") {
-    entries = [];
-    pending.clear();
-    try {
-      api.storage.session.remove(STORAGE_KEY).catch(() => {});
-    } catch (_e) {}
-    sendResponse({ ok: true });
-    return true;
-  }
-  if (msg?.type === "setFilter" && typeof msg.pattern === "string" && msg.pattern) {
-    applyFilter(msg.pattern);
-    try {
-      api.storage.local.set({ urlFilter: msg.pattern }).catch(() => {});
-    } catch (_e) {}
-    sendResponse({ ok: true, filter: currentFilter.urls[0] });
+    sendResponse({ ok: true, stats: { ...stats } });
     return true;
   }
   return false;
 });
 
-// ---------------------------------------------------------------- boot (async, après l'enregistrement)
-
-(async function boot() {
-  // restaurer l'historique persisté (survit aux redémarrages du background)
-  try {
-    const stored = await api.storage.session.get(STORAGE_KEY);
-    if (Array.isArray(stored[STORAGE_KEY])) entries = stored[STORAGE_KEY];
-  } catch (_e) {}
-
-  // restaurer le filtre personnalisé éventuel
-  try {
-    const s = await api.storage.local.get("urlFilter");
-    if (s.urlFilter) applyFilter(s.urlFilter);
-  } catch (_e) {}
-
-  console.info(
-    "RS Sniffer démarré — filtre:", currentFilter.urls[0],
-    "| webRequest:", typeof api.webRequest,
-  );
-})();
+console.info("RS Time Injector démarré — en attente de requêtes path_scores");

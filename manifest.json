@@ -1,21 +1,13 @@
 {
     "manifest_version": 3,
-    "name": "RosettaStonks Sniffer",
-    "version": "0.4.2",
-    "description": "Inspecte en temps réel les requêtes réseau de Rosetta Stone (et tout autre site) pour déboguer RosettaStonks.",
-    "permissions": ["webRequest", "webRequestBlocking", "storage", "tabs"],
+    "name": "RS Time Injector",
+    "version": "0.1.0",
+    "description": "Ajoute du temps à Rosetta Stone Foundations : capture la requête path_scores automatiquement et envoie du temps à la demande, sans leçon ni validation.",
+    "permissions": ["webRequest", "webRequestBlocking", "storage"],
     "host_permissions": ["<all_urls>"],
-    "background": {
-        "scripts": ["worker.js"]
-    },
+    "background": { "scripts": ["worker.js"] },
     "action": {
         "default_popup": "popup/index.html",
-        "default_title": "RS Sniffer"
-    },
-    "browser_specific_settings": {
-        "gecko": {
-            "id": "rosettastonks-sniffer@local",
-            "strict_min_version": "115.0"
-        }
+        "default_title": "RS Time Injector"
     }
 }
