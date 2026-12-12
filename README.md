@@ -4,7 +4,7 @@ Extension Firefox qui ajoute du temps sur **Rosetta Stone Foundations**.
 
 ## C'est quoi ?
 
-Rosetta Stone limite le nombre de leçons/jours selon ton plan. L'extension capture la requête `path_scores` que l'app envoie à `tracking.rosettastone.com`, puis rejoue cette requête avec du **temps ajouté** — sans passer par une leçon ni validation.
+L'extension capture la requête `path_scores` que l'app envoie à `tracking.rosettastone.com`, puis rejoue cette requête avec du **temps ajouté** — sans passer par une leçon ni validation.
 
 ## Installation sur Firefox
 
