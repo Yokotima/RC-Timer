@@ -24,6 +24,6 @@ Tu entres un nombre de minutes dans le popup → l'extension découpe le temps e
 2. Ouvre le popup de l'extension → le statut doit afficher « template capturé »
 3. Entre le nombre de minutes → **Add Time**
 
-> **PS :** L'envoi tourne dans le background : tu peux fermer la popup juste après
-> avoir cliqué sur Add Time, elle continue jusqu'au bout. L'ajout peut se faire n'importe où (y compris si rosetta n'est pas ouvert, tant que le token est présent sur l'extention). Je recommande de le faire depuis le menu principal,
+> **PS :** L'envoi ne tourne pas dans le background.
+> L'ajout peut se faire n'importe où (y compris si rosetta n'est pas ouvert, tant que le token est présent sur l'extention). Je recommande de le faire depuis le menu principal,
 > pour voir le temps ajouté en direct (rafraîchis avec F5).
